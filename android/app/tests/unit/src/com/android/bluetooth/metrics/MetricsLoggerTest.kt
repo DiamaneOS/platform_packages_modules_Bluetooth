@@ -26,6 +26,8 @@ import android.platform.test.annotations.DisableFlags
 import android.platform.test.annotations.EnableFlags
 import android.platform.test.flag.junit.SetFlagsRule
 import android.provider.Settings
+import android.os.StrictMode
+import android.os.strictmode.Violation
 import androidx.test.filters.MediumTest
 import androidx.test.platform.app.InstrumentationRegistry
 import com.android.bluetooth.BluetoothMetricsProto
@@ -50,6 +52,7 @@ import com.google.common.hash.Funnels
 import com.google.common.truth.Truth.assertThat
 import com.google.common.truth.Truth.assertWithMessage
 import com.google.protobuf.InvalidProtocolBufferException
+import java.io.File
 import java.time.LocalDateTime
 import java.time.ZoneId
 import org.junit.After
@@ -57,6 +60,7 @@ import org.junit.Before
 import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
+import org.junit.rules.TemporaryFolder
 import org.mockito.Mock
 import org.mockito.Mockito
 import org.mockito.Mockito.doNothing
@@ -74,6 +78,7 @@ import org.mockito.kotlin.whenever
 class MetricsLoggerTest {
     @get:Rule val mockitoRule = MockitoRule()
     @get:Rule val setFlagsRule = SetFlagsRule()
+    @get:Rule val temporaryFolder = TemporaryFolder()
 
     @Mock private lateinit var adapterService: AdapterService
     @Mock private lateinit var remoteDevices: RemoteDevices
@@ -139,6 +144,36 @@ class MetricsLoggerTest {
     @After
     fun tearDown() {
         testableMetricsLogger.close()
+    }
+
+    @Test
+    @DisableFlags(Flags.FLAG_METRICS_RAW_BLOOMFILTER)
+    fun bloomFilterReadsAreBufferedAndCloseTheirFiles() {
+        val deviceFilter = temporaryFolder.newFile("device-filter")
+        val medicalFilter = temporaryFolder.newFile("medical-filter")
+        DeviceBloomfilterGenerator.generateDefaultBloomfilter(deviceFilter.path)
+        MedicalDeviceBloomfilterGenerator.generateDefaultBloomfilter(medicalFilter.path)
+        val descriptorsBefore = File("/proc/self/fd").list()!!.size
+        val violations = mutableListOf<Violation>()
+        val oldPolicy = StrictMode.getThreadPolicy()
+        StrictMode.setThreadPolicy(
+            StrictMode.ThreadPolicy.Builder()
+                .detectUnbufferedIo()
+                .penaltyListener({ it.run() }) { violations.add(it) }
+                .build()
+        )
+        try {
+            repeat(32) {
+                assertThat(testableMetricsLogger.initBloomFilter(deviceFilter.path)).isTrue()
+                assertThat(testableMetricsLogger.initMedicalDeviceBloomFilter(medicalFilter.path))
+                    .isTrue()
+            }
+        } finally {
+            StrictMode.setThreadPolicy(oldPolicy)
+        }
+        assertThat(violations).isEmpty()
+        // Allow incidental framework descriptors, while rejecting one leak per read.
+        assertThat(File("/proc/self/fd").list()!!.size).isAtMost(descriptorsBefore + 4)
     }
 
     /** Test add counters and send them to statsd */
